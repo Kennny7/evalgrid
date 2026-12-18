@@ -1,4 +1,14 @@
-# EvalGrid
+<div align="center">
+  <img src="assets/evalgrid-icon.svg" alt="EvalGrid Icon" width="84" height="84" />
+  <h1>EvalGrid</h1>
+  <p><strong>Automated LLM Evaluation, Benchmarking &amp; Telemetry Engine</strong></p>
+  <p>
+    <a href="docs/user-guide.md">User Guide</a> &bull;
+    <a href="https://github.com/Kennny7/schemapulse">SchemaPulse</a> &bull;
+    <a href="https://github.com/Kennny7/veriloop">VeriLoop</a> &bull;
+    <a href="LICENSE">MIT License</a>
+  </p>
+</div>
 
 **Version:** `v0.1.0` | **License:** MIT | **Role:** Service #4 (Automated LLM Evaluation & Telemetry Engine) | **Stack:** FastAPI, LangGraph, TimescaleDB (PostgreSQL 16), PgBouncer, YugabyteDB, Redis Streams, Milvus, MinIO, Prometheus, Grafana, Langfuse, ELK, vLLM, Angular 22
 
