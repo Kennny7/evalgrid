@@ -1,0 +1,526 @@
+<div class="shell">
+  <!-- Auth Gate -->
+  <section *ngIf="!user" class="auth-screen" aria-label="EvalGrid Sign In">
+    <div class="auth-card">
+      <header class="auth-header">
+        <div class="brand-mark">EG</div>
+        <div>
+          <h1>EvalGrid v0.1.0</h1>
+          <p class="subtitle">Automated LLM Evaluation &amp; Telemetry Engine</p>
+        </div>
+      </header>
+
+      <div class="auth-switch" role="tablist" aria-label="Authentication mode">
+        <button type="button" role="tab" [attr.aria-selected]="authMode === 'login'" (click)="authMode = 'login'; authError = ''">Sign In</button>
+        <button type="button" role="tab" [attr.aria-selected]="authMode === 'register'" (click)="authMode = 'register'; authError = ''">Register</button>
+      </div>
+
+      <form (ngSubmit)="submitAuth()" class="auth-form" novalidate>
+        <div class="field" *ngIf="authMode === 'register'">
+          <label for="auth-name">Full Name</label>
+          <input id="auth-name" name="fullName" type="text" [(ngModel)]="authName" required minlength="2" autocomplete="name" />
+          <div class="field-error">Please enter your full name (at least 2 characters).</div>
+        </div>
+
+        <div class="field">
+          <label for="auth-email">Email Address</label>
+          <span id="auth-email-hint" class="hint">Format: name&#64;example.com</span>
+          <input id="auth-email" name="email" type="email" [(ngModel)]="authEmail" required autocomplete="email" aria-describedby="auth-email-hint" />
+          <div class="field-error">Enter a valid email address in the format name&#64;example.com.</div>
+        </div>
+
+        <div class="field">
+          <label for="auth-password">Password</label>
+          <span id="auth-pw-hint" class="hint">Minimum 8 characters</span>
+          <input id="auth-password" name="password" type="password" [(ngModel)]="authPassword" required minlength="8" autocomplete="current-password" aria-describedby="auth-pw-hint" />
+          <div class="field-error">Password must be at least 8 characters long.</div>
+        </div>
+
+        <div *ngIf="authError" class="alert crit" role="alert">{{ authError }}</div>
+
+        <button type="submit" class="btn primary full" [disabled]="authBusy">
+          {{ authBusy ? 'Working...' : (authMode === 'login' ? 'Sign In to Console' : 'Create Viewer Account') }}
+        </button>
+      </form>
+
+      <div class="demo-creds">
+        <p class="hint">Local demo accounts:</p>
+        <div class="btn-row">
+          <button type="button" class="btn ghost" (click)="fillDemoCredentials('admin')">Use Admin Demo</button>
+          <button type="button" class="btn ghost" (click)="fillDemoCredentials('viewer')">Use Viewer Demo</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Main Console -->
+  <ng-container *ngIf="user">
+    <header class="topbar">
+      <div class="topbar-brand">
+        <span class="brand-mark">EG</span>
+        <div>
+          <strong>EvalGrid</strong>
+          <span class="tag">v0.1.0</span>
+          <span class="subline">LLM Evaluation &amp; Telemetry Console</span>
+        </div>
+      </div>
+      <div class="topbar-actions">
+        <span class="pill" [class.ok]="llmStatus?.profile?.status === 'online'" [class.warn]="llmStatus?.profile?.status === 'fallback'" [class.crit]="llmStatus?.profile?.status === 'offline'">
+          LLM: {{ llmStatus?.profile?.status || 'probing' }} ({{ llmStatus?.profile?.active_model || 'none' }})
+        </span>
+        <span class="user-badge">{{ user.email }} [{{ user.role }}]</span>
+        <button type="button" class="btn ghost" (click)="refreshAll()" [disabled]="loading">Refresh</button>
+        <button type="button" class="btn ghost" (click)="signOut()">Sign Out</button>
+      </div>
+    </header>
+
+    <nav class="tabbar" role="tablist" aria-label="EvalGrid workspace sections">
+      <button
+        *ngFor="let t of tabs; let i = index"
+        type="button"
+        role="tab"
+        [id]="'tab-' + t.key"
+        [attr.aria-selected]="activeTab === t.key"
+        (click)="selectTab(t.key)"
+        (keydown)="onTabKeydown($event, i)"
+      >{{ t.label }}</button>
+    </nav>
+
+    <div *ngIf="toast" class="banner ok" role="status">{{ toast }}</div>
+    <div *ngIf="errorBanner" class="banner crit" role="alert">{{ errorBanner }}</div>
+
+    <main class="content">
+      <!-- OVERVIEW -->
+      <section *ngIf="activeTab === 'overview'" role="tabpanel" aria-labelledby="tab-overview">
+        <div class="kpi-grid" *ngIf="summary">
+          <div class="kpi"><span class="kpi-label">Total Evaluations</span><strong class="kpi-val">{{ summary.total_evaluations }}</strong></div>
+          <div class="kpi"><span class="kpi-label">Pass Rate</span><strong class="kpi-val">{{ pct(summary.pass_rate) }}</strong></div>
+          <div class="kpi"><span class="kpi-label">Mean Overall</span><strong class="kpi-val">{{ pct(summary.mean_overall_score) }}</strong></div>
+          <div class="kpi"><span class="kpi-label">Faithfulness</span><strong class="kpi-val">{{ pct(summary.mean_faithfulness) }}</strong></div>
+          <div class="kpi"><span class="kpi-label">Answer Relevance</span><strong class="kpi-val">{{ pct(summary.mean_answer_relevance) }}</strong></div>
+          <div class="kpi"><span class="kpi-label">JSON Validity</span><strong class="kpi-val">{{ pct(summary.json_validity_rate) }}</strong></div>
+          <div class="kpi"><span class="kpi-label">Avg TTFT</span><strong class="kpi-val">{{ summary.avg_ttft_ms }} ms</strong></div>
+          <div class="kpi"><span class="kpi-label">p95 Latency</span><strong class="kpi-val">{{ summary.p95_latency_ms }} ms</strong></div>
+          <div class="kpi"><span class="kpi-label">Est. Cost (USD)</span><strong class="kpi-val">${{ summary.total_cost_usd.toFixed(5) }}</strong></div>
+          <div class="kpi" [class.kpi-alert]="summary.open_drift_alerts > 0"><span class="kpi-label">Open Drift Alerts</span><strong class="kpi-val">{{ summary.open_drift_alerts }}</strong></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Score Trends Over Time</h2>
+            <div class="legend">
+              <span class="leg leg-overall">Overall</span>
+              <span class="leg leg-faith">Faithfulness</span>
+              <span class="leg leg-rel">Relevance</span>
+            </div>
+          </div>
+          <svg class="trend-chart" viewBox="0 0 640 150" role="img" aria-label="Time series trend chart of overall score, faithfulness, and answer relevance">
+            <line x1="12" y1="138" x2="628" y2="138" class="axis" />
+            <line x1="12" y1="75" x2="628" y2="75" class="axis dashed" />
+            <line x1="12" y1="12" x2="628" y2="12" class="axis dashed" />
+            <polyline [attr.points]="chartPolyline('overall_score')" class="line overall" />
+            <polyline [attr.points]="chartPolyline('faithfulness')" class="line faith" />
+            <polyline [attr.points]="chartPolyline('answer_relevance')" class="line rel" />
+          </svg>
+        </div>
+
+        <div class="card" *ngIf="summary?.model_breakdown?.length">
+          <h2>Model Comparison Breakdown</h2>
+          <div tabindex="0" role="region" aria-label="Model comparison breakdown table" class="table-wrapper">
+            <table>
+              <thead>
+                <tr><th>Model</th><th>Runs</th><th>Mean Score</th><th>Faithfulness</th><th>Avg Latency</th><th>Pass Rate</th><th>Cost (USD)</th></tr>
+              </thead>
+              <tbody>
+                <tr *ngFor="let m of summary.model_breakdown">
+                  <th>{{ m.model_name }}</th>
+                  <td>{{ m.count }}</td>
+                  <td>{{ pct(m.mean_score) }}</td>
+                  <td>{{ pct(m.mean_faithfulness) }}</td>
+                  <td>{{ m.avg_latency_ms }} ms</td>
+                  <td>{{ pct(m.pass_rate) }}</td>
+                  <td>${{ m.cost_usd.toFixed(5) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Recent Evaluations</h2>
+          <div tabindex="0" role="region" aria-label="Recent evaluation results table" class="table-wrapper">
+            <table>
+              <thead>
+                <tr><th>ID</th><th>Source</th><th>Model</th><th>Overall</th><th>Faithfulness</th><th>Relevance</th><th>TTFT / Total</th><th>Status</th></tr>
+              </thead>
+              <tbody>
+                <tr *ngFor="let e of evaluations">
+                  <th><code>{{ e.id }}</code></th>
+                  <td>{{ e.source }}</td>
+                  <td>{{ e.model_name }}</td>
+                  <td>{{ pct(e.overall_score) }}</td>
+                  <td>{{ pct(e.faithfulness) }}</td>
+                  <td>{{ pct(e.answer_relevance) }}</td>
+                  <td>{{ e.ttft_ms }} / {{ e.total_latency_ms }} ms</td>
+                  <td><span class="pill" [class.ok]="e.passed" [class.crit]="!e.passed">{{ e.passed ? 'PASS' : 'FAIL' }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- EVALUATE PLAYGROUND -->
+      <section *ngIf="activeTab === 'evaluate'" role="tabpanel" aria-labelledby="tab-evaluate">
+        <div class="two-col">
+          <div class="card">
+            <h2>POST /evaluate Playground</h2>
+            <div class="field">
+              <label for="ev-prompt">Prompt</label>
+              <textarea id="ev-prompt" rows="2" [(ngModel)]="evalForm.prompt"></textarea>
+            </div>
+            <div class="field">
+              <label for="ev-ctx">Retrieved Context (separate multiple chunks with a line containing ---)</label>
+              <textarea id="ev-ctx" rows="4" [(ngModel)]="evalForm.contextsText"></textarea>
+            </div>
+            <div class="field">
+              <label for="ev-resp">Candidate LLM Response</label>
+              <textarea id="ev-resp" rows="3" [(ngModel)]="evalForm.response"></textarea>
+            </div>
+            <div class="field">
+              <label for="ev-exp">Expected Ground-Truth Answer</label>
+              <input id="ev-exp" type="text" [(ngModel)]="evalForm.expected_answer" />
+            </div>
+            <div class="field">
+              <label for="ev-schema">Optional JSON Schema (Draft 2020-12)</label>
+              <textarea id="ev-schema" rows="2" [(ngModel)]="evalForm.expected_schema_text" placeholder='{"type": "object", "required": ["answer"]}'></textarea>
+            </div>
+            <div class="row-grid">
+              <div class="field">
+                <label for="ev-model">Model Label</label>
+                <input id="ev-model" type="text" [(ngModel)]="evalForm.model_name" />
+              </div>
+              <div class="field">
+                <label for="ev-ttft">TTFT (ms)</label>
+                <input id="ev-ttft" type="number" [(ngModel)]="evalForm.ttft_ms" />
+              </div>
+              <div class="field">
+                <label for="ev-tot">Total Latency (ms)</label>
+                <input id="ev-tot" type="number" [(ngModel)]="evalForm.total_latency_ms" />
+              </div>
+            </div>
+            <div class="field">
+              <label for="ev-override">Live Generate Model Override (optional)</label>
+              <select id="ev-override" [(ngModel)]="evalForm.model_override">
+                <option value="">Use Auto-Tuned Active Model ({{ llmStatus?.profile?.active_model }})</option>
+                <option *ngFor="let m of llmModels" [value]="m.model">[{{ m.tier }}] {{ m.model }}</option>
+              </select>
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" [(ngModel)]="evalForm.use_llm_judge" />
+              Blend active LLM-as-a-Judge score (slower, deeper semantic verification)
+            </label>
+            <div class="btn-row">
+              <button type="button" class="btn primary" (click)="runManualEval()" [disabled]="evalBusy">Score Provided Response</button>
+              <button type="button" class="btn secondary" (click)="runLiveGenerateEval()" [disabled]="evalBusy">Generate &amp; Score via Live LLM</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Score Breakdown</h2>
+            <p *ngIf="!evalResult" class="hint">Submit a response on the left to inspect deterministic metrics, semantic grounding scores, and claim-by-claim verdicts.</p>
+            <ng-container *ngIf="evalResult">
+              <div class="score-hero">
+                <span class="big-score">{{ pct(evalResult.overall_score) }}</span>
+                <span class="pill" [class.ok]="evalResult.passed" [class.crit]="!evalResult.passed">{{ evalResult.passed ? 'PASS' : 'FAIL' }}</span>
+                <span class="tag">{{ evalResult.judge_mode }}</span>
+              </div>
+              <div class="mini-grid">
+                <div><span>Exact Match</span><strong>{{ pct(evalResult.exact_match) }}</strong></div>
+                <div><span>Token F1</span><strong>{{ pct(evalResult.token_f1) }}</strong></div>
+                <div><span>Faithfulness</span><strong>{{ pct(evalResult.faithfulness) }}</strong></div>
+                <div><span>Relevance</span><strong>{{ pct(evalResult.answer_relevance) }}</strong></div>
+                <div><span>Ctx Precision</span><strong>{{ pct(evalResult.context_precision) }}</strong></div>
+                <div><span>Ctx Recall</span><strong>{{ pct(evalResult.context_recall) }}</strong></div>
+                <div><span>TTFT / Total</span><strong>{{ evalResult.ttft_ms }} / {{ evalResult.total_latency_ms }} ms</strong></div>
+                <div><span>Cost (USD)</span><strong>${{ evalResult.estimated_cost_usd.toFixed(6) }}</strong></div>
+              </div>
+              <p *ngIf="evalResult.details?.schema_message" class="hint">Schema check: {{ evalResult.details.schema_message }}</p>
+              <p *ngIf="evalResult.details?.judge_rationale" class="hint">Judge rationale: {{ evalResult.details.judge_rationale }}</p>
+              <h3>Claim Grounding Audit</h3>
+              <ul class="claim-list">
+                <li *ngFor="let c of evalResult.details?.claim_verdicts || []" [class.ok-line]="c.supported" [class.bad-line]="!c.supported">
+                  <strong>[{{ c.supported ? 'SUPPORTED' : 'UNSUPPORTED' }} | {{ c.reason }}]</strong> {{ c.claim }}
+                </li>
+              </ul>
+            </ng-container>
+          </div>
+        </div>
+      </section>
+
+      <!-- A/B REGRESSION LAB -->
+      <section *ngIf="activeTab === 'ab'" role="tabpanel" aria-labelledby="tab-ab">
+        <div class="card">
+          <h2>Run Pairwise A/B &amp; Regression Test</h2>
+          <div class="row-grid">
+            <div class="field">
+              <label for="ab-ds">Golden Dataset</label>
+              <select id="ab-ds" [(ngModel)]="abForm.dataset_id">
+                <option *ngFor="let d of datasets" [value]="d.id">{{ d.name }} ({{ d.case_count }})</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ab-mode">Execution Mode</label>
+              <select id="ab-mode" [(ngModel)]="abForm.execution_mode">
+                <option value="simulated">Simulated (Fast Demo: Baseline vs Grounded)</option>
+                <option value="live_llm">Live LLM (Real Model Calls with TTFT)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="ab-max">Cases</label>
+              <input id="ab-max" type="number" min="2" max="25" [(ngModel)]="abForm.max_cases" />
+            </div>
+          </div>
+          <div class="row-grid">
+            <div class="field">
+              <label for="ab-a">Variant A Model / Preset</label>
+              <input id="ab-a" type="text" [(ngModel)]="abForm.variant_a_model" placeholder="baseline_verbose_noisy or qwen2.5:7b" />
+            </div>
+            <div class="field">
+              <label for="ab-b">Variant B Model / Preset</label>
+              <input id="ab-b" type="text" [(ngModel)]="abForm.variant_b_model" placeholder="grounded_concise or llama3:8b" />
+            </div>
+          </div>
+          <button type="button" class="btn primary" (click)="runABTest()" [disabled]="abBusy">
+            {{ abBusy ? 'Running Pairwise Test...' : 'Run Statistical A/B Test' }}
+          </button>
+        </div>
+
+        <div class="card" *ngIf="activeABRun">
+          <div class="card-head">
+            <h2>Latest Report: {{ activeABRun.id }}</h2>
+            <span class="pill" [class.ok]="activeABRun.recommendation === 'PROMOTE_B'" [class.crit]="activeABRun.recommendation === 'REGRESSION_BLOCKED'" [class.warn]="activeABRun.recommendation === 'INCONCLUSIVE' || activeABRun.recommendation === 'KEEP_A'">
+              {{ activeABRun.recommendation }}
+            </span>
+          </div>
+          <div class="mini-grid">
+            <div><span>Mean Score A</span><strong>{{ pct(activeABRun.mean_score_a) }}</strong></div>
+            <div><span>Mean Score B</span><strong>{{ pct(activeABRun.mean_score_b) }}</strong></div>
+            <div><span>Delta (B - A)</span><strong>{{ (activeABRun.mean_delta >= 0 ? '+' : '') + (activeABRun.mean_delta * 100).toFixed(2) }}%</strong></div>
+            <div><span>B Win Rate</span><strong>{{ pct(activeABRun.b_win_rate) }}</strong></div>
+            <div><span>95% Bootstrap CI</span><strong>[{{ activeABRun.ci_low }}, {{ activeABRun.ci_high }}]</strong></div>
+            <div><span>Exact Sign p-value</span><strong>{{ activeABRun.p_value }}</strong></div>
+          </div>
+          <div class="winbar" role="img" aria-label="Pairwise win/tie/loss distribution">
+            <div class="win-a" [style.width]="abBarWidth(activeABRun.a_wins, activeABRun.total_cases)">A: {{ activeABRun.a_wins }}</div>
+            <div class="win-t" [style.width]="abBarWidth(activeABRun.ties, activeABRun.total_cases)">Tie: {{ activeABRun.ties }}</div>
+            <div class="win-b" [style.width]="abBarWidth(activeABRun.b_wins, activeABRun.total_cases)">B: {{ activeABRun.b_wins }}</div>
+          </div>
+          <div tabindex="0" role="region" aria-label="Case by case A/B comparison" class="table-wrapper">
+            <table>
+              <thead><tr><th>Case</th><th>Score A</th><th>Score B</th><th>Delta</th><th>Winner</th><th>Prompt</th></tr></thead>
+              <tbody>
+                <tr *ngFor="let c of activeABRun.summary?.case_reports || []">
+                  <th><code>{{ c.case_id }}</code></th>
+                  <td>{{ pct(c.score_a) }}</td>
+                  <td>{{ pct(c.score_b) }}</td>
+                  <td>{{ c.delta }}</td>
+                  <td><span class="pill" [class.ok]="c.winner === 'B'" [class.warn]="c.winner === 'tie'" [class.crit]="c.winner === 'A'">{{ c.winner }}</span></td>
+                  <td>{{ c.prompt }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- GOLDEN DATASETS -->
+      <section *ngIf="activeTab === 'datasets'" role="tabpanel" aria-labelledby="tab-datasets">
+        <div class="card">
+          <div class="card-head">
+            <h2>Golden Dataset Suites &amp; Synthetic Generator</h2>
+            <div class="btn-row">
+              <button type="button" class="btn secondary" (click)="triggerSeed(false)">Re-Seed Cached</button>
+              <button type="button" class="btn secondary" (click)="triggerSeed(true)">Download Fresh Online Data</button>
+              <button type="button" class="btn primary" (click)="triggerSyntheticGen()">Generate Synthetic Edge Cases</button>
+            </div>
+          </div>
+          <div class="ds-grid">
+            <button *ngFor="let d of datasets" type="button" class="ds-card" [class.selected]="d.id === selectedDatasetId" (click)="loadCases(d.id)">
+              <strong>{{ d.name }}</strong>
+              <span class="hint">{{ d.domain }} | {{ d.case_count }} cases | {{ d.version }}</span>
+              <span class="mono-small">{{ d.minio_key || 'in-db' }}</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Add Golden Case to {{ selectedDatasetId }}</h2>
+          <div class="row-grid">
+            <div class="field"><label for="gc-p">Prompt</label><input id="gc-p" [(ngModel)]="caseForm.prompt" /></div>
+            <div class="field"><label for="gc-c">Context</label><input id="gc-c" [(ngModel)]="caseForm.context" /></div>
+            <div class="field"><label for="gc-e">Expected Answer</label><input id="gc-e" [(ngModel)]="caseForm.expected_answer" /></div>
+          </div>
+          <button type="button" class="btn primary" (click)="submitNewCase()">Save &amp; Index Golden Case</button>
+        </div>
+
+        <div class="card">
+          <h2>Cases in {{ selectedDatasetId }} ({{ datasetCases.length }})</h2>
+          <div tabindex="0" role="region" aria-label="Golden cases table" class="table-wrapper">
+            <table>
+              <thead><tr><th>ID</th><th>Source</th><th>Prompt</th><th>Expected Answer</th></tr></thead>
+              <tbody>
+                <tr *ngFor="let c of datasetCases">
+                  <th><code>{{ c.id }}</code></th>
+                  <td>{{ c.source_type }}</td>
+                  <td>{{ c.prompt }}</td>
+                  <td>{{ c.expected_answer }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- STREAMS & DRIFT ALERTS -->
+      <section *ngIf="activeTab === 'drift'" role="tabpanel" aria-labelledby="tab-drift">
+        <div class="two-col">
+          <div class="card">
+            <h2>Async Live Traffic Queue ({{ queueStatus?.backend }})</h2>
+            <p class="hint">Stream: <code>{{ queueStatus?.stream_key }}</code> | Depth: <strong>{{ queueStatus?.depth }}</strong> | Processed: <strong>{{ queueStatus?.total_processed }}</strong></p>
+            <div class="field"><label for="tr-p">Live Prompt</label><input id="tr-p" [(ngModel)]="trafficForm.prompt" /></div>
+            <div class="field"><label for="tr-r">Live Response</label><input id="tr-r" [(ngModel)]="trafficForm.response" /></div>
+            <div class="btn-row">
+              <button type="button" class="btn primary" (click)="ingestOneTraffic()">POST /telemetry/ingest (202)</button>
+              <button type="button" class="btn danger" (click)="triggerDriftSim()">Simulate Production Drift Wave</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Sliding Window Drift Status: <span class="pill" [class.ok]="driftStatus?.status === 'healthy'" [class.warn]="driftStatus?.status === 'warning'" [class.crit]="driftStatus?.status === 'critical'">{{ driftStatus?.status || 'unknown' }}</span></h2>
+            <div tabindex="0" role="region" aria-label="Drift metrics comparison" class="table-wrapper">
+              <table>
+                <thead><tr><th>Metric</th><th>Baseline</th><th>Recent</th><th>% Change</th><th>Z-Score</th><th>State</th></tr></thead>
+                <tbody>
+                  <tr *ngFor="let k of driftMetricKeys()">
+                    <th>{{ k }}</th>
+                    <td>{{ driftStatus.metrics[k].baseline_mean }}</td>
+                    <td>{{ driftStatus.metrics[k].recent_mean }}</td>
+                    <td>{{ driftStatus.metrics[k].pct_change }}%</td>
+                    <td>{{ driftStatus.metrics[k].z_score }}</td>
+                    <td><span class="pill" [class.ok]="driftStatus.metrics[k].severity === 'OK'" [class.warn]="driftStatus.metrics[k].severity === 'WARNING'" [class.crit]="driftStatus.metrics[k].severity === 'CRITICAL'">{{ driftStatus.metrics[k].severity }}</span></td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Triggered Drift Alerts ({{ driftAlerts.length }})</h2>
+          <div tabindex="0" role="region" aria-label="Drift alerts table" class="table-wrapper">
+            <table>
+              <thead><tr><th>Severity</th><th>Metric</th><th>Message</th><th>Status</th><th>Action</th></tr></thead>
+              <tbody>
+                <tr *ngFor="let a of driftAlerts">
+                  <th><span class="pill" [class.warn]="a.severity === 'WARNING'" [class.crit]="a.severity === 'CRITICAL'">{{ a.severity }}</span></th>
+                  <td>{{ a.metric }}</td>
+                  <td>{{ a.message }}</td>
+                  <td>{{ a.status }}</td>
+                  <td>
+                    <button *ngIf="a.status === 'open'" type="button" class="btn ghost" (click)="acknowledgeAlert(a.id)">Acknowledge</button>
+                    <span *ngIf="a.status !== 'open'" class="hint">Acked</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- LLM TUNER & LOGS -->
+      <section *ngIf="activeTab === 'system'" role="tabpanel" aria-labelledby="tab-system">
+        <div class="two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>Dynamic LLM Auto-Tuner</h2>
+              <button type="button" class="btn secondary" (click)="reprobeLLM()">Re-Probe Now</button>
+            </div>
+            <div class="mini-grid" *ngIf="llmStatus?.profile">
+              <div><span>Status</span><strong>{{ llmStatus.profile.status }}</strong></div>
+              <div><span>Backend</span><strong>{{ llmStatus.profile.detected_backend }}</strong></div>
+              <div><span>Active Model</span><strong>{{ llmStatus.profile.active_model }}</strong></div>
+              <div><span>Context Window</span><strong>{{ llmStatus.profile.context_window }}</strong></div>
+              <div><span>Token Mode</span><strong>{{ llmStatus.profile.token_mode }}</strong></div>
+              <div><span>Max Tokens</span><strong>{{ llmStatus.profile.effective_max_tokens_label }}</strong></div>
+              <div><span>Chunk Size</span><strong>{{ llmStatus.profile.chunk_size }}</strong></div>
+              <div><span>Chunk Overlap</span><strong>{{ llmStatus.profile.chunk_overlap }}</strong></div>
+            </div>
+            <div *ngIf="user.role === 'admin'" class="override-box">
+              <h3>Admin Runtime Override</h3>
+              <div class="row-grid">
+                <div class="field"><label for="llm-url">Base URL</label><input id="llm-url" [(ngModel)]="llmForm.base_url" /></div>
+                <div class="field"><label for="llm-mod">Preferred Model</label><input id="llm-mod" [(ngModel)]="llmForm.model" /></div>
+                <div class="field">
+                  <label for="llm-tm">Token Mode</label>
+                  <select id="llm-tm" [(ngModel)]="llmForm.token_mode">
+                    <option value="unlimited">unlimited</option>
+                    <option value="auto">auto</option>
+                    <option value="fixed">fixed</option>
+                  </select>
+                </div>
+              </div>
+              <button type="button" class="btn primary" (click)="saveLLMConfig()">Apply &amp; Re-Probe</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <h2>Connected Infrastructure</h2>
+            <pre class="json-box" *ngIf="integrations">{{ integrations | json }}</pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Logged LLM Adaptations (llm.adapted)</h2>
+          <div tabindex="0" role="region" aria-label="LLM adaptations history" class="table-wrapper">
+            <table>
+              <thead><tr><th>Time</th><th>Parameter</th><th>Previous</th><th>New</th><th>Reason</th></tr></thead>
+              <tbody>
+                <tr *ngFor="let ad of llmStatus?.persisted_adaptations || llmStatus?.profile?.adaptations || []">
+                  <th><code>{{ ad.created_at || ad.timestamp }}</code></th>
+                  <td><code>{{ ad.parameter }}</code></td>
+                  <td>{{ ad.previous_value }}</td>
+                  <td><strong>{{ ad.new_value }}</strong></td>
+                  <td>{{ ad.reason }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Structured JSON Event Logs</h2>
+            <div class="btn-row">
+              <input type="text" placeholder="Filter event (e.g. llm.adapted)" [(ngModel)]="logEventFilter" />
+              <select [(ngModel)]="logLevelFilter">
+                <option value="">All Levels</option>
+                <option value="INFO">INFO</option>
+                <option value="WARNING">WARNING</option>
+                <option value="ERROR">ERROR</option>
+              </select>
+              <button type="button" class="btn secondary" (click)="refreshLogs()">Apply Filter</button>
+            </div>
+          </div>
+          <div class="log-stream">
+            <div *ngFor="let log of logs" class="log-row">
+              <span class="pill" [class.ok]="log.level === 'INFO'" [class.warn]="log.level === 'WARNING'" [class.crit]="log.level === 'ERROR'">{{ log.level }}</span>
+              <code>{{ log.event }}</code>
+              <span class="hint">{{ log | json }}</span>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </ng-container>
+</div>
