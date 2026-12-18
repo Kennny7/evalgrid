@@ -1,0 +1,44 @@
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Private owner documentation (publishing runbooks, credentials guidance)
+docs/private/
+docs/PRIVATE_*.md
+PRIVACY_NOTES.md
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+dist/
+build/
+*.spec
+*.nupkg
+
+# Local runtime state & logs
+logs/
+*.log
+*.jsonl
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/local_objects/
+data/seed/*.tmp
+
+# Angular frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.angular/
+frontend/.cache/
+
+# IDEs / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
