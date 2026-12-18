@@ -1,0 +1,81 @@
+{
+  "title": "EvalGrid - LLM Evaluation & Telemetry Overview",
+  "uid": "evalgrid-overview-v1",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "10s",
+  "panels": [
+    {
+      "id": 1,
+      "type": "stat",
+      "title": "Total Evaluations",
+      "gridPos": { "h": 4, "w": 6, "x": 0, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [{ "expr": "sum(evalgrid_eval_requests_total)" }]
+    },
+    {
+      "id": 2,
+      "type": "stat",
+      "title": "Drift Alerts Triggered",
+      "gridPos": { "h": 4, "w": 6, "x": 6, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [{ "expr": "sum(evalgrid_drift_alerts_total)" }]
+    },
+    {
+      "id": 3,
+      "type": "stat",
+      "title": "Redis Stream Queue Depth",
+      "gridPos": { "h": 4, "w": 6, "x": 12, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [{ "expr": "evalgrid_stream_queue_depth" }]
+    },
+    {
+      "id": 4,
+      "type": "stat",
+      "title": "LLM Adaptations Logged",
+      "gridPos": { "h": 4, "w": 6, "x": 18, "y": 0 },
+      "datasource": { "type": "prometheus", "uid": "Prometheus" },
+      "targets": [{ "expr": "sum(evalgrid_llm_adaptations_total)" }]
+    },
+    {
+      "id": 5,
+      "type": "timeseries",
+      "title": "Overall Score & Faithfulness Over Time (TimescaleDB)",
+      "gridPos": { "h": 8, "w": 12, "x": 0, "y": 4 },
+      "datasource": { "type": "postgres", "uid": "TimescaleDB" },
+      "targets": [
+        {
+          "rawSql": "SELECT time_bucket('1 minute', created_at) AS time, AVG(overall_score) AS overall, AVG(faithfulness) AS faithfulness, AVG(answer_relevance) AS relevance FROM eval_results GROUP BY 1 ORDER BY 1;",
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "type": "timeseries",
+      "title": "Latency (TTFT & Total ms) Over Time (TimescaleDB)",
+      "gridPos": { "h": 8, "w": 12, "x": 12, "y": 4 },
+      "datasource": { "type": "postgres", "uid": "TimescaleDB" },
+      "targets": [
+        {
+          "rawSql": "SELECT time_bucket('1 minute', created_at) AS time, AVG(ttft_ms) AS avg_ttft_ms, AVG(total_latency_ms) AS avg_total_ms FROM eval_results GROUP BY 1 ORDER BY 1;",
+          "format": "time_series"
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "type": "timeseries",
+      "title": "Cumulative Token Cost USD (TimescaleDB)",
+      "gridPos": { "h": 7, "w": 24, "x": 0, "y": 12 },
+      "datasource": { "type": "postgres", "uid": "TimescaleDB" },
+      "targets": [
+        {
+          "rawSql": "SELECT time_bucket('5 minutes', created_at) AS time, model_name, SUM(estimated_cost_usd) AS cost_usd FROM eval_results GROUP BY 1, 2 ORDER BY 1;",
+          "format": "time_series"
+        }
+      ]
+    }
+  ]
+}
