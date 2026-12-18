@@ -1,0 +1,118 @@
+:root {
+  color-scheme: dark light;
+
+  --bg-light: #f4f6f9;
+  --bg-dark: #0b0f14;
+  --surface-light: #ffffff;
+  --surface-dark: #131922;
+  --surface-alt-light: #edf1f6;
+  --surface-alt-dark: #1a2230;
+  --border-light: #d5dce6;
+  --border-dark: #283244;
+  --text-light: #141a24;
+  --text-dark: #e6ecf5;
+  --muted-light: #526075;
+  --muted-dark: #93a3ba;
+
+  --accent-light: #0f62fe;
+  --accent-dark: #5ea0ff;
+  --ok-light: #0e7a48;
+  --ok-dark: #3cd08b;
+  --warn-light: #9a6000;
+  --warn-dark: #f2b84b;
+  --crit-light: #b91c1c;
+  --crit-dark: #f87171;
+
+  /* Fallback defaults for browsers without light-dark() */
+  --bg: var(--bg-dark);
+  --surface: var(--surface-dark);
+  --surface-alt: var(--surface-alt-dark);
+  --border: var(--border-dark);
+  --text: var(--text-dark);
+  --muted: var(--muted-dark);
+  --accent: var(--accent-dark);
+  --ok: var(--ok-dark);
+  --warn: var(--warn-dark);
+  --crit: var(--crit-dark);
+
+  --radius: 10px;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    --bg: var(--bg-light);
+    --surface: var(--surface-light);
+    --surface-alt: var(--surface-alt-light);
+    --border: var(--border-light);
+    --text: var(--text-light);
+    --muted: var(--muted-light);
+    --accent: var(--accent-light);
+    --ok: var(--ok-light);
+    --warn: var(--warn-light);
+    --crit: var(--crit-light);
+  }
+}
+
+@supports (color: light-dark(white, black)) {
+  :root {
+    --bg: light-dark(var(--bg-light), var(--bg-dark));
+    --surface: light-dark(var(--surface-light), var(--surface-dark));
+    --surface-alt: light-dark(var(--surface-alt-light), var(--surface-alt-dark));
+    --border: light-dark(var(--border-light), var(--border-dark));
+    --text: light-dark(var(--text-light), var(--text-dark));
+    --muted: light-dark(var(--muted-light), var(--muted-dark));
+    --accent: light-dark(var(--accent-light), var(--accent-dark));
+    --ok: light-dark(var(--ok-light), var(--ok-dark));
+    --warn: light-dark(var(--warn-light), var(--warn-dark));
+    --crit: light-dark(var(--crit-light), var(--crit-dark));
+    accent-color: var(--accent);
+    scrollbar-color: var(--border) var(--surface);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--sans);
+  line-height: 1.45;
+  min-height: 100%;
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+pre,
+code {
+  font-family: var(--mono);
+  font-size: 0.84rem;
+}
+
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
