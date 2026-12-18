@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: "evalgrid-api"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["evalgrid-api:8000"]
+        labels:
+          service: "evalgrid"
+          env: "docker"
+
+  - job_name: "milvus"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["milvus:9091"]
