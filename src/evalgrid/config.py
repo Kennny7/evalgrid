@@ -36,6 +36,8 @@ class Settings(BaseSettings):
     llm_reasoning_effort: str = "none"
     llm_fallback_base_url: str = "http://127.0.0.1:11434/v1"
     llm_fallback_model: str = "qwen2.5:7b"
+    # Optional ordered failover chain: comma-separated "base_url|model" entries
+    llm_fallback_endpoints: str = ""
     llm_token_mode: str = "unlimited"  # "unlimited" | "auto" | "fixed"
     llm_max_tokens: int = 0
     llm_context_window: int = 0
@@ -142,6 +144,31 @@ class Settings(BaseSettings):
     @property
     def is_production(self) -> bool:
         return self.evalgrid_backend_mode.strip().lower() == "production"
+
+    @property
+    def llm_fallback_chain(self) -> list[tuple[str, str]]:
+        """Ordered, deduplicated fallback (base_url, model) pairs after the primary endpoint."""
+        seen: set[tuple[str, str]] = {(self.llm_base_url.rstrip("/"), self.llm_model.strip())}
+        chain: list[tuple[str, str]] = []
+        for raw in self.llm_fallback_endpoints.split(","):
+            entry = raw.strip()
+            if not entry:
+                continue
+            if "|" in entry:
+                url_part, model_part = entry.split("|", 1)
+            else:
+                url_part, model_part = entry, ""
+            url = url_part.strip().rstrip("/")
+            model = model_part.strip()
+            if not url or (url, model) in seen:
+                continue
+            seen.add((url, model))
+            chain.append((url, model))
+        fb_url = self.llm_fallback_base_url.strip().rstrip("/")
+        fb_model = self.llm_fallback_model.strip()
+        if fb_url and (fb_url, fb_model) not in seen:
+            chain.append((fb_url, fb_model))
+        return chain
 
     @property
     def should_init_milvus(self) -> bool:
