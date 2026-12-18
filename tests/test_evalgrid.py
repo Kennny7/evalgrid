@@ -55,6 +55,7 @@ def _make_test_settings(tmp_path: Path) -> Settings:
         encoding="utf-8",
     )
     return Settings(
+        _env_file=None,
         evalgrid_env="test",
         evalgrid_backend_mode="local",
         evalgrid_enable_in_process_worker=False,
@@ -66,6 +67,7 @@ def _make_test_settings(tmp_path: Path) -> Settings:
         enable_llm_judge=False,
         llm_base_url="http://127.0.0.1:19999/v1",  # unreachable on purpose
         llm_fallback_base_url="http://127.0.0.1:19998/v1",  # unreachable on purpose
+        llm_fallback_endpoints="",
         llm_token_mode="unlimited",
         jwt_secret_key="test-secret-key-for-evalgrid-unit-tests-only-32bytes",
         drift_baseline_window=10,
@@ -286,3 +288,83 @@ def test_fastapi_endpoints_and_auth(tmp_path: Path) -> None:
         assert push.status_code == 200
         assert push.json()["pushed"] is False
         assert push.json()["veriloop_reachable"] is False
+
+
+def test_ordered_multi_endpoint_failover(tmp_path: Path, monkeypatch) -> None:
+    import evalgrid.llm.adapter as eg_adapter
+
+    cfg = _make_test_settings(tmp_path)
+    cfg.llm_base_url = "http://primary.local:8000/v1"
+    cfg.llm_model = "qwen38"
+    cfg.llm_api_key = "secret-primary-key"
+    cfg.llm_fallback_endpoints = (
+        "http://fb1.local:8080/v1|gemma-4,"
+        "http://fb2.local:8080/v1|qwen3.6"
+    )
+    cfg.llm_fallback_base_url = "http://127.0.0.1:11434/v1"
+    cfg.llm_fallback_model = "qwen2.5:7b"
+
+    def fake_probe(base_url, preferred_model, api_key, timeout):
+        if base_url == "http://primary.local:8000/v1":
+            return True, ["qwen38"], 16384, "vllm", ""
+        if base_url == "http://fb1.local:8080/v1":
+            return True, ["gemma-4"], 262144, "llama.cpp", ""
+        if base_url == "http://fb2.local:8080/v1":
+            return True, ["qwen3.6"], 262144, "llama.cpp", ""
+        return False, [], 0, "none", "offline"
+
+    calls: list[tuple[str, str]] = []
+
+    class _FakeResp:
+        def __init__(self, status_code: int, payload: dict) -> None:
+            self.status_code = status_code
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+        def json(self) -> dict:
+            return self._payload
+
+    class _FakeClient:
+        def __init__(self, timeout=None) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def post(self, url, headers=None, json=None):
+            auth = (headers or {}).get("Authorization", "")
+            calls.append((url, auth))
+            if "primary.local" in url:
+                raise RuntimeError("primary dropped mid-request")
+            if "fb1.local" in url:
+                return _FakeResp(503, {})
+            return _FakeResp(
+                200,
+                {
+                    "choices": [{"message": {"content": "ok from fb2"}}],
+                    "usage": {"prompt_tokens": 3, "completion_tokens": 3},
+                },
+            )
+
+    monkeypatch.setattr(eg_adapter, "_probe_endpoint", fake_probe)
+    monkeypatch.setattr(eg_adapter.httpx, "Client", _FakeClient)
+
+    adapter = DynamicLLMAdapter(cfg)
+    prof = adapter.probe(force=True)
+    assert prof.status == "online"
+    assert prof.active_model == "qwen38"
+    assert len(prof.fallback_endpoints) == 3
+
+    res = adapter.generate_with_metrics("sys", "hi", stream=False)
+    assert res.text == "ok from fb2"
+    assert res.model_used == "qwen3.6"
+    assert adapter.profile.status == "fallback"
+    assert calls[0] == ("http://primary.local:8000/v1/chat/completions", "Bearer secret-primary-key")
+    assert calls[1][1] == ""
+    assert calls[2][1] == ""
