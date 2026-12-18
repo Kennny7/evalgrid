@@ -77,6 +77,7 @@ class ActiveLLMProfile:
     fallback_reachable: bool = False
     primary_models: list[str] = field(default_factory=list)
     fallback_models: list[str] = field(default_factory=list)
+    fallback_endpoints: list[dict[str, Any]] = field(default_factory=list)
     last_probe_error: str = ""
     last_probed_at: str = ""
     adaptations: list[AdaptationRecord] = field(default_factory=list)
@@ -114,6 +115,7 @@ class DynamicLLMAdapter:
             chunk_overlap=settings.chunk_overlap or 200,
         )
         self._last_probe_ts = 0.0
+        self._down_until: dict[str, float] = {}
 
     def _record_adaptation(
         self,
@@ -172,7 +174,6 @@ class DynamicLLMAdapter:
             old_batch = self.profile.judge_batch_size
 
             primary_url = self.settings.llm_base_url.rstrip("/")
-            fallback_url = self.settings.llm_fallback_base_url.rstrip("/")
             api_key = self.settings.llm_api_key
 
             chosen_url = ""
@@ -183,6 +184,7 @@ class DynamicLLMAdapter:
             fallback_ok = False
             primary_models: list[str] = []
             fallback_models: list[str] = []
+            fallback_endpoints: list[dict[str, Any]] = []
             error_msg = ""
 
             # 1. Probe primary endpoint
@@ -200,27 +202,40 @@ class DynamicLLMAdapter:
             else:
                 error_msg = f"Primary ({primary_url}) unreachable: {err}"
 
-            # 2. Always probe fallback list too (useful for A/B testing local models), use if primary offline
-            if fallback_url:
+            # 2. Probe ordered fallback chain (useful for failover & multi-model A/B discovery)
+            for fb_url, fb_pref_model in self.settings.llm_fallback_chain:
                 ok_fb, models_fb, ctx_fb, backend_fb, err_fb = _probe_endpoint(
-                    fallback_url, self.settings.llm_fallback_model, "", probe_timeout
+                    fb_url, fb_pref_model, "", probe_timeout
+                )
+                picked_fb = _pick_model(fb_pref_model, models_fb) if ok_fb else fb_pref_model
+                fallback_endpoints.append(
+                    {
+                        "base_url": fb_url,
+                        "model": picked_fb,
+                        "reachable": ok_fb,
+                        "backend": backend_fb if ok_fb else "none",
+                        "context_window": ctx_fb if ok_fb else 0,
+                        "models": models_fb,
+                        "error": "" if ok_fb else err_fb,
+                    }
                 )
                 if ok_fb:
                     fallback_ok = True
-                    fallback_models = models_fb
-                    if not primary_ok:
-                        chosen_url = fallback_url
+                    fallback_models.extend([m for m in models_fb if m not in fallback_models])
+                    if not chosen_url:
+                        chosen_url = fb_url
                         backend = backend_fb
                         detected_ctx = ctx_fb
-                        chosen_model = _pick_model(self.settings.llm_fallback_model, models_fb)
+                        chosen_model = picked_fb
                         self.profile.status = "fallback"
-                elif not primary_ok:
-                    error_msg = f"{error_msg}; Fallback ({fallback_url}) unreachable: {err_fb}"
+                elif not chosen_url:
+                    error_msg = f"{error_msg}; Fallback ({fb_url}) unreachable: {err_fb}"
 
             self.profile.primary_reachable = primary_ok
             self.profile.fallback_reachable = fallback_ok
             self.profile.primary_models = primary_models
             self.profile.fallback_models = fallback_models
+            self.profile.fallback_endpoints = fallback_endpoints
             self.profile.last_probe_error = error_msg
             self.profile.last_probed_at = datetime.now(timezone.utc).isoformat()
             self._last_probe_ts = now
@@ -391,19 +406,21 @@ class DynamicLLMAdapter:
                         and self.settings.llm_base_url.rstrip("/") == prof.active_base_url,
                     }
                 )
-        if prof.fallback_reachable:
-            for m in prof.fallback_models:
-                if "embed" in m.lower():
+        if prof.fallback_endpoints:
+            for ep in prof.fallback_endpoints:
+                if not ep.get("reachable"):
                     continue
-                items.append(
-                    {
-                        "model": m,
-                        "base_url": self.settings.llm_fallback_base_url.rstrip("/"),
-                        "tier": "fallback",
-                        "active": m == prof.active_model
-                        and self.settings.llm_fallback_base_url.rstrip("/") == prof.active_base_url,
-                    }
-                )
+                for m in ep.get("models") or []:
+                    if "embed" in m.lower():
+                        continue
+                    items.append(
+                        {
+                            "model": m,
+                            "base_url": ep["base_url"],
+                            "tier": "fallback",
+                            "active": m == prof.active_model and ep["base_url"] == prof.active_base_url,
+                        }
+                    )
         return items
 
     def override_config(
@@ -443,74 +460,103 @@ class DynamicLLMAdapter:
             self.settings.chunk_overlap = max(0, int(chunk_overlap))
         return self.probe(force=True)
 
-    def _resolve_target(
+    def _candidate_targets(
         self,
         model_override: str | None = None,
         base_url_override: str | None = None,
-    ) -> tuple[str, str, str, str]:
-        """Resolve (base_url, model, backend, api_key) for a completion call."""
+    ) -> list[tuple[str, str, str, str, str]]:
+        """Build ordered list of (base_url, model, backend, api_key, tier) candidates.
+
+        Explicit base_url_override or model_override pins the call to that exact target
+        so A/B evaluations never misattribute a fallback model's output.
+        """
         prof = self.probe(force=False)
+        primary_url = self.settings.llm_base_url.rstrip("/")
         if base_url_override:
             url = base_url_override.rstrip("/")
-            key = (
-                self.settings.llm_api_key
-                if url == self.settings.llm_base_url.rstrip("/")
-                else ""
-            )
-            return url, (model_override or prof.active_model), "override", key
+            key = self.settings.llm_api_key if url == primary_url else ""
+            return [(url, model_override or prof.active_model, "override", key, "override")]
 
         if model_override:
             if prof.primary_reachable and any(
                 model_override.lower() in m.lower() for m in prof.primary_models
             ):
-                return (
-                    self.settings.llm_base_url.rstrip("/"),
-                    _pick_model(model_override, prof.primary_models),
-                    "primary",
-                    self.settings.llm_api_key,
-                )
-            if prof.fallback_reachable and any(
-                model_override.lower() in m.lower() for m in prof.fallback_models
-            ):
-                return (
-                    self.settings.llm_fallback_base_url.rstrip("/"),
-                    _pick_model(model_override, prof.fallback_models),
-                    "ollama",
+                return [
+                    (
+                        primary_url,
+                        _pick_model(model_override, prof.primary_models),
+                        prof.detected_backend if prof.active_base_url == primary_url else "primary",
+                        self.settings.llm_api_key,
+                        "primary",
+                    )
+                ]
+            for ep in prof.fallback_endpoints:
+                if ep.get("reachable") and any(
+                    model_override.lower() in m.lower() for m in (ep.get("models") or [])
+                ):
+                    return [
+                        (
+                            ep["base_url"],
+                            _pick_model(model_override, ep["models"]),
+                            ep.get("backend") or "fallback",
+                            "",
+                            "fallback",
+                        )
+                    ]
+            if prof.status != "offline" and prof.active_base_url:
+                key = self.settings.llm_api_key if prof.active_base_url == primary_url else ""
+                return [(prof.active_base_url, model_override, prof.detected_backend, key, "pinned")]
+            return []
+
+        ordered: list[tuple[str, str, str, str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        now = time.monotonic()
+
+        def _add(url: str, model: str, backend: str, key: str, tier: str) -> None:
+            clean_url = url.rstrip("/")
+            if not clean_url or not model or (clean_url, model) in seen:
+                return
+            seen.add((clean_url, model))
+            ordered.append((clean_url, model, backend, key, tier))
+
+        if prof.status != "offline" and prof.active_base_url:
+            active_key = self.settings.llm_api_key if prof.active_base_url == primary_url else ""
+            active_tier = "primary" if prof.active_base_url == primary_url else "fallback"
+            _add(prof.active_base_url, prof.active_model, prof.detected_backend, active_key, active_tier)
+
+        if prof.primary_reachable:
+            _add(
+                primary_url,
+                _pick_model(self.settings.llm_model, prof.primary_models),
+                prof.detected_backend if prof.active_base_url == primary_url else "primary",
+                self.settings.llm_api_key,
+                "primary",
+            )
+        for ep in prof.fallback_endpoints:
+            if ep.get("reachable") and ep.get("base_url") and ep.get("model"):
+                _add(
+                    ep["base_url"],
+                    ep["model"],
+                    ep.get("backend") or "fallback",
                     "",
+                    "fallback",
                 )
 
-        if prof.status == "offline" or not prof.active_base_url:
-            return "", model_override or prof.active_model, "none", ""
-        key = self.settings.llm_api_key if prof.primary_reachable else ""
-        return prof.active_base_url, model_override or prof.active_model, prof.detected_backend, key
+        healthy = [c for c in ordered if now >= self._down_until.get(c[0], 0.0)]
+        return healthy if healthy else ordered
 
-    def generate_with_metrics(
+    def _call_single_endpoint(
         self,
+        base_url: str,
+        model: str,
+        backend: str,
+        api_key: str,
         system_prompt: str,
         user_prompt: str,
-        model_override: str | None = None,
-        base_url_override: str | None = None,
-        temperature: float | None = None,
-        max_tokens_override: int | None = None,
-        stream: bool = True,
+        temperature: float | None,
+        max_tokens_override: int | None,
+        stream: bool,
     ) -> LLMGenerationResult:
-        """Run a chat completion and measure real streaming TTFT, total latency, and tokens."""
-        base_url, model, backend, api_key = self._resolve_target(model_override, base_url_override)
-        if not base_url:
-            return LLMGenerationResult(
-                text="",
-                model_used=model,
-                base_url="",
-                backend="none",
-                ttft_ms=0.0,
-                total_latency_ms=0.0,
-                prompt_tokens=0,
-                completion_tokens=0,
-                tokens_per_second=0.0,
-                streamed=False,
-                error="No reachable LLM endpoint.",
-            )
-
         url = f"{base_url}/chat/completions"
         headers = {"Content-Type": "application/json"}
         if api_key:
@@ -528,7 +574,6 @@ class DynamicLLMAdapter:
         effort = (self.settings.llm_reasoning_effort or "").strip()
         if effort:
             body["reasoning_effort"] = effort
-        # Only set max_tokens if explicitly requested or non-unlimited mode
         eff_max = (
             max_tokens_override
             if max_tokens_override is not None
@@ -550,9 +595,7 @@ class DynamicLLMAdapter:
                     with client.stream("POST", url, headers=headers, json=body) as resp:
                         resp.raise_for_status()
                         for line in resp.iter_lines():
-                            if not line:
-                                continue
-                            if not line.startswith("data:"):
+                            if not line or not line.startswith("data:"):
                                 continue
                             payload_str = line[5:].strip()
                             if payload_str == "[DONE]":
@@ -631,6 +674,86 @@ class DynamicLLMAdapter:
                 streamed=stream,
                 error=str(exc),
             )
+
+    def generate_with_metrics(
+        self,
+        system_prompt: str,
+        user_prompt: str,
+        model_override: str | None = None,
+        base_url_override: str | None = None,
+        temperature: float | None = None,
+        max_tokens_override: int | None = None,
+        stream: bool = True,
+    ) -> LLMGenerationResult:
+        """Run a chat completion with ordered failover and real streaming TTFT metrics."""
+        candidates = self._candidate_targets(model_override, base_url_override)
+        if not candidates:
+            return LLMGenerationResult(
+                text="",
+                model_used=model_override or self.profile.active_model,
+                base_url="",
+                backend="none",
+                ttft_ms=0.0,
+                total_latency_ms=0.0,
+                prompt_tokens=0,
+                completion_tokens=0,
+                tokens_per_second=0.0,
+                streamed=False,
+                error="No reachable LLM endpoint.",
+            )
+
+        pinned = bool(base_url_override or model_override)
+        last_result: LLMGenerationResult | None = None
+        for idx, (base_url, model, backend, api_key, tier) in enumerate(candidates):
+            res = self._call_single_endpoint(
+                base_url=base_url,
+                model=model,
+                backend=backend,
+                api_key=api_key,
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                temperature=temperature,
+                max_tokens_override=max_tokens_override,
+                stream=stream,
+            )
+            if not res.error and res.text:
+                self._down_until.pop(base_url, None)
+                if not pinned and idx > 0:
+                    old_url = self.profile.active_base_url
+                    old_model = self.profile.active_model
+                    self.profile.active_base_url = base_url
+                    self.profile.active_model = model
+                    self.profile.detected_backend = backend
+                    self.profile.status = "online" if tier == "primary" else "fallback"
+                    self._record_adaptation(
+                        "active_base_url",
+                        old_url,
+                        base_url,
+                        f"Mid-request failover switched to {tier} endpoint ({model}) after previous endpoint failed.",
+                    )
+                    self._record_adaptation(
+                        "active_model",
+                        old_model,
+                        model,
+                        f"Active model updated by mid-request failover to {base_url}.",
+                    )
+                return res
+
+            last_result = res
+            if not pinned:
+                self._down_until[base_url] = time.monotonic() + 60.0
+                if idx + 1 < len(candidates):
+                    log_event(
+                        "llm.failover_attempt",
+                        level="WARNING",
+                        failed_endpoint=base_url,
+                        failed_model=model,
+                        reason=res.error or "empty_completion",
+                        next_endpoint=candidates[idx + 1][0],
+                        next_model=candidates[idx + 1][1],
+                    )
+        assert last_result is not None
+        return last_result
 
     def complete(
         self,
@@ -741,10 +864,14 @@ def _pick_model(preferred: str, available: list[str]) -> str:
 
 def _infer_context_window(model: str) -> int:
     low = model.lower()
-    if any(k in low for k in ("gemma-4", "gemma4")):
+    if "inkling" in low:
+        return 655360
+    if any(k in low for k in ("gemma-4", "gemma4", "qwen3.6")):
+        return 262144
+    if "gpt-oss" in low:
         return 131072
+    if any(k in low for k in ("qwen38", "qwen3.8", "mistral", "mixtral", "deepseek")):
+        return 16384
     if any(k in low for k in ("qwen2.5", "llama-3.1", "llama3.1")):
         return 32768
-    if any(k in low for k in ("mistral", "mixtral", "deepseek")):
-        return 16384
     return 8192
