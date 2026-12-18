@@ -1,0 +1,535 @@
+# EvalGrid Production-Grade Scalable Docker Compose Stack (v0.1.0)
+# All host ports use the 3xxxx block to avoid collisions with:
+#   - Host OS / Postgres / Ollama: 5432, 5433, 5434, 8053, 11434
+#   - VeriLoop (Service #3): 13000, 14200, 15000, 15044, 15435, 15601, 16379, 17000, 18000, 18080, 19000-19002, 19091, 19200, 19530
+#   - SchemaPulse (Service #2): 23000, 24200, 25000, 25044, 25432, 25435, 25601, 26379, 26432, 27000, 28000, 28088, 29000-29002, 29090, 29091, 29200, 29530
+#
+# Profiles:
+#   default (core): timescaledb, pgbouncer, yugabytedb, redis, minio, etcd, milvus, evalgrid-api, evalgrid-worker, evalgrid-ui
+#   monitoring:     prometheus, grafana
+#   langfuse:       langfuse-db, langfuse
+#   elk:            elasticsearch, logstash, kibana
+#   full:           monitoring + langfuse + elk
+#   gpu:            vllm (requires NVIDIA GPU + NVIDIA Container Toolkit)
+
+services:
+  # --- TimescaleDB / PostgreSQL 16 (time-series benchmark scores & eval metadata) ---
+  timescaledb:
+    image: timescale/timescaledb:latest-pg16
+    container_name: evalgrid-timescaledb
+    command: >
+      postgres
+      -c shared_preload_libraries=timescaledb,pg_stat_statements
+      -c pg_stat_statements.track=all
+      -c max_connections=150
+      -c log_min_duration_statement=250
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-evalgrid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evalgrid_dev_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-evalgrid}
+    ports:
+      - "35432:5432"
+    volumes:
+      - tsdb_data:/var/lib/postgresql/data
+      - ./infra/postgres/init-timescaledb.sql:/docker-entrypoint-initdb.d/01-init-timescaledb.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-evalgrid} -d ${POSTGRES_DB:-evalgrid}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- PgBouncer Connection Pooler ---
+  pgbouncer:
+    image: edoburu/pgbouncer:v1.23.1-p3
+    container_name: evalgrid-pgbouncer
+    environment:
+      DB_USER: ${POSTGRES_USER:-evalgrid}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-evalgrid_dev_pw}
+      DB_HOST: timescaledb
+      DB_PORT: "5432"
+      DB_NAME: ${POSTGRES_DB:-evalgrid}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "250"
+      DEFAULT_POOL_SIZE: "25"
+      MIN_POOL_SIZE: "2"
+      ADMIN_USERS: ${POSTGRES_USER:-evalgrid}
+      STATS_USERS: ${POSTGRES_USER:-evalgrid}
+      AUTH_TYPE: scram-sha-256
+      IGNORE_STARTUP_PARAMETERS: extra_float_digits,options
+    ports:
+      - "36432:6432"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -p 6432 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 6
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- YugabyteDB (PostgreSQL-compatible distributed SQL audit archive) ---
+  yugabytedb:
+    image: yugabytedb/yugabyte:2.20.7.0-b58
+    container_name: evalgrid-yugabytedb
+    command: >
+      bin/yugabyted start
+      --daemon=false
+      --base_dir=/home/yugabyte/yb_data
+      --tserver_flags=ysql_max_connections=100
+    ports:
+      - "35435:5433"
+      - "37000:7000"
+      - "39002:9000"
+    volumes:
+      - yb_data:/home/yugabyte/yb_data
+      - ./infra/yugabyte/init-yugabyte.sql:/docker-entrypoint-initdb.d/01-init-yugabyte.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "bin/ysqlsh -h 127.0.0.1 -p 5433 -U yugabyte -d yugabyte -c 'SELECT 1' || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 12
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- Redis 7.4 (Redis Streams async grading queue + hot cache + drift buffer) ---
+  redis:
+    image: redis:7.4-alpine
+    container_name: evalgrid-redis
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy noeviction
+    ports:
+      - "36379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- MinIO (S3-compatible object storage for golden datasets, A/B reports & Milvus backing) ---
+  minio:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    container_name: evalgrid-minio
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-minioadmin123}
+    ports:
+      - "39000:9000"
+      - "39001:9001"
+    volumes:
+      - minio_data:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- etcd (metadata coordination required by Milvus) ---
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.16
+    container_name: evalgrid-etcd
+    environment:
+      ETCD_AUTO_COMPACTION_MODE: revision
+      ETCD_AUTO_COMPACTION_RETENTION: "1000"
+      ETCD_QUOTA_BACKEND_BYTES: "4294967296"
+      ETCD_SNAPSHOT_COUNT: "50000"
+    command: >
+      etcd
+      -advertise-client-urls=http://127.0.0.1:2379
+      -listen-client-urls=http://0.0.0.0:2379
+      --data-dir /etcd
+    volumes:
+      - etcd_data:/etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- Milvus Standalone (semantic dedup & nearest-failure vector index) ---
+  milvus:
+    image: milvusdb/milvus:v2.4.15
+    container_name: evalgrid-milvus
+    command: ["milvus", "run", "standalone"]
+    security_opt:
+      - seccomp:unconfined
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+      MINIO_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-minioadmin123}
+    ports:
+      - "39530:19530"
+      - "39091:9091"
+    volumes:
+      - milvus_data:/var/lib/milvus
+    depends_on:
+      etcd:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 20s
+      timeout: 10s
+      retries: 8
+      start_period: 40s
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- EvalGrid FastAPI Evaluation & Telemetry Control Plane ---
+  evalgrid-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: evalgrid-api
+    environment:
+      EVALGRID_ENV: production
+      EVALGRID_BACKEND_MODE: production
+      EVALGRID_HOST: 0.0.0.0
+      EVALGRID_PORT: "8000"
+      EVALGRID_ENABLE_IN_PROCESS_WORKER: "false"
+      EVALGRID_CORS_ORIGINS: http://localhost:34200,http://127.0.0.1:34200,http://localhost:4200
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-evalgrid}:${POSTGRES_PASSWORD:-evalgrid_dev_pw}@pgbouncer:6432/${POSTGRES_DB:-evalgrid}
+      PGBOUNCER_HOST: pgbouncer
+      PGBOUNCER_PORT: "6432"
+      PGBOUNCER_DATABASE: pgbouncer
+      PGBOUNCER_ADMIN_USER: ${POSTGRES_USER:-evalgrid}
+      PGBOUNCER_ADMIN_PASSWORD: ${POSTGRES_PASSWORD:-evalgrid_dev_pw}
+      YUGABYTE_DATABASE_URL: postgresql+psycopg://yugabyte:yugabyte@yugabytedb:5433/yugabyte
+      YUGABYTE_MIRROR_ENABLED: "true"
+      REDIS_URL: redis://redis:6379/0
+      REDIS_STREAM_KEY: ${REDIS_STREAM_KEY:-evalgrid:live_traffic}
+      REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-evalgrid-graders}
+      REDIS_CONSUMER_NAME: api-observer
+      MILVUS_HOST: milvus
+      MILVUS_PORT: "19530"
+      MILVUS_COLLECTION: ${MILVUS_COLLECTION:-evalgrid_golden_cases}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin123}
+      MINIO_BUCKET: ${MINIO_BUCKET:-evalgrid-artifacts}
+      MINIO_SECURE: "false"
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://10.210.8.154:8080/v1}
+      LLM_MODEL: ${LLM_MODEL:-Gemma-4-26B-A4B}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-none}
+      LLM_FALLBACK_BASE_URL: http://host.docker.internal:11434/v1
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-qwen2.5:7b}
+      LLM_TOKEN_MODE: ${LLM_TOKEN_MODE:-unlimited}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-0}
+      LLM_CONTEXT_WINDOW: ${LLM_CONTEXT_WINDOW:-0}
+      CHUNK_SIZE: ${CHUNK_SIZE:-0}
+      CHUNK_OVERLAP: ${CHUNK_OVERLAP:-0}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-ollama}
+      EMBEDDING_BASE_URL: http://host.docker.internal:11434
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text:latest}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-768}
+      JWT_SECRET_KEY: ${JWT_SECRET_KEY:-change-this-secret-key-before-production-deployment-32chars}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@evalgrid.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-EvalGridAdmin!2026}
+      VIEWER_EMAIL: ${VIEWER_EMAIL:-demo@evalgrid.local}
+      VIEWER_PASSWORD: ${VIEWER_PASSWORD:-EvalGridDemo!2026}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: json
+      LOG_FILE_PATH: /app/logs/evalgrid.jsonl
+      LOGSTASH_HTTP_URL: ${DOCKER_LOGSTASH_URL:-}
+      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+      LANGFUSE_HOST: http://langfuse:3000
+      LANGFUSE_PUBLIC_KEY: ${LANGFUSE_PUBLIC_KEY:-}
+      LANGFUSE_SECRET_KEY: ${LANGFUSE_SECRET_KEY:-}
+      VERILOOP_BASE_URL: http://host.docker.internal:18000
+      SCHEMAPULSE_BASE_URL: http://host.docker.internal:28000
+    ports:
+      - "38000:8000"
+    volumes:
+      - ./logs:/app/logs
+      - ./data/seed:/app/data/seed
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+      pgbouncer:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- EvalGrid Standalone Async Grading Worker (consumes Redis Streams) ---
+  evalgrid-worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: evalgrid-worker
+    command: ["evalgrid", "worker"]
+    environment:
+      EVALGRID_ENV: production
+      EVALGRID_BACKEND_MODE: production
+      EVALGRID_ENABLE_IN_PROCESS_WORKER: "false"
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-evalgrid}:${POSTGRES_PASSWORD:-evalgrid_dev_pw}@pgbouncer:6432/${POSTGRES_DB:-evalgrid}
+      YUGABYTE_DATABASE_URL: postgresql+psycopg://yugabyte:yugabyte@yugabytedb:5433/yugabyte
+      YUGABYTE_MIRROR_ENABLED: "true"
+      REDIS_URL: redis://redis:6379/0
+      REDIS_STREAM_KEY: ${REDIS_STREAM_KEY:-evalgrid:live_traffic}
+      REDIS_CONSUMER_GROUP: ${REDIS_CONSUMER_GROUP:-evalgrid-graders}
+      REDIS_CONSUMER_NAME: docker-worker-1
+      MILVUS_HOST: milvus
+      MILVUS_PORT: "19530"
+      MILVUS_COLLECTION: ${MILVUS_COLLECTION:-evalgrid_golden_cases}
+      MINIO_ENDPOINT: minio:9000
+      MINIO_ACCESS_KEY: ${MINIO_ACCESS_KEY:-minioadmin}
+      MINIO_SECRET_KEY: ${MINIO_SECRET_KEY:-minioadmin123}
+      MINIO_BUCKET: ${MINIO_BUCKET:-evalgrid-artifacts}
+      MINIO_SECURE: "false"
+      LLM_BASE_URL: ${LLM_BASE_URL:-http://10.210.8.154:8080/v1}
+      LLM_MODEL: ${LLM_MODEL:-Gemma-4-26B-A4B}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_FALLBACK_BASE_URL: http://host.docker.internal:11434/v1
+      LLM_FALLBACK_MODEL: ${LLM_FALLBACK_MODEL:-qwen2.5:7b}
+      LLM_TOKEN_MODE: ${LLM_TOKEN_MODE:-unlimited}
+      EMBEDDING_PROVIDER: ${EMBEDDING_PROVIDER:-ollama}
+      EMBEDDING_BASE_URL: http://host.docker.internal:11434
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text:latest}
+      EMBEDDING_DIM: ${EMBEDDING_DIM:-768}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMAT: json
+      LOG_FILE_PATH: /app/logs/evalgrid-worker.jsonl
+      LOGSTASH_HTTP_URL: ${DOCKER_LOGSTASH_URL:-}
+      LANGFUSE_ENABLED: ${LANGFUSE_ENABLED:-false}
+      LANGFUSE_HOST: http://langfuse:3000
+    volumes:
+      - ./logs:/app/logs
+      - ./data/seed:/app/data/seed
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      evalgrid-api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "python -c 'import os; os.kill(1, 0)'"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- EvalGrid Angular 22 Open-Source Live Demo & Auth Console ---
+  evalgrid-ui:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: evalgrid-ui
+    ports:
+      - "34200:80"
+    depends_on:
+      - evalgrid-api
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- Prometheus Metrics Scraper (Profile: monitoring | full) ---
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    profiles: ["monitoring", "full"]
+    container_name: evalgrid-prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+      - "--storage.tsdb.retention.time=15d"
+    ports:
+      - "39090:9090"
+    volumes:
+      - ./infra/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prom_data:/prometheus
+    depends_on:
+      - evalgrid-api
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- Grafana OSS Benchmark & Drift Dashboards (Profile: monitoring | full) ---
+  grafana:
+    image: grafana/grafana-oss:11.3.1
+    profiles: ["monitoring", "full"]
+    container_name: evalgrid-grafana
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-evalgrid_grafana_pw}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      POSTGRES_USER: ${POSTGRES_USER:-evalgrid}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-evalgrid_dev_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-evalgrid}
+    ports:
+      - "33001:3000"
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./infra/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./infra/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+      - timescaledb
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- Langfuse v2 LLM & LangGraph Tracing (Profile: langfuse | full) ---
+  langfuse-db:
+    image: postgres:16-alpine
+    profiles: ["langfuse", "full"]
+    container_name: evalgrid-langfuse-db
+    environment:
+      POSTGRES_USER: langfuse
+      POSTGRES_PASSWORD: ${LANGFUSE_DB_PASSWORD:-langfuse_dev_pw}
+      POSTGRES_DB: langfuse
+    volumes:
+      - langfuse_db_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U langfuse"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  langfuse:
+    image: langfuse/langfuse:2
+    profiles: ["langfuse", "full"]
+    container_name: evalgrid-langfuse
+    environment:
+      DATABASE_URL: postgresql://langfuse:${LANGFUSE_DB_PASSWORD:-langfuse_dev_pw}@langfuse-db:5432/langfuse
+      NEXTAUTH_SECRET: ${LANGFUSE_NEXTAUTH_SECRET:-evalgrid-langfuse-nextauth-secret-change-in-prod}
+      SALT: ${LANGFUSE_SALT:-evalgrid-langfuse-salt-change-in-prod}
+      NEXTAUTH_URL: http://localhost:33000
+      TELEMETRY_ENABLED: "false"
+    ports:
+      - "33000:3000"
+    depends_on:
+      langfuse-db:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- ELK Stack: Elasticsearch + Logstash + Kibana (Profile: elk | full) ---
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.16.1
+    profiles: ["elk", "full"]
+    container_name: evalgrid-elasticsearch
+    environment:
+      discovery.type: single-node
+      xpack.security.enabled: "false"
+      ES_JAVA_OPTS: "-Xms512m -Xmx512m"
+    ports:
+      - "39200:9200"
+    volumes:
+      - es_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:9200/_cluster/health || exit 1"]
+      interval: 20s
+      timeout: 10s
+      retries: 10
+      start_period: 30s
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  logstash:
+    image: docker.elastic.co/logstash/logstash:8.16.1
+    profiles: ["elk", "full"]
+    container_name: evalgrid-logstash
+    environment:
+      LS_JAVA_OPTS: "-Xms256m -Xmx256m"
+    ports:
+      - "35000:5000"
+      - "35044:5044"
+    volumes:
+      - ./infra/logstash/pipeline:/usr/share/logstash/pipeline:ro
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  kibana:
+    image: docker.elastic.co/kibana/kibana:8.16.1
+    profiles: ["elk", "full"]
+    container_name: evalgrid-kibana
+    environment:
+      ELASTICSEARCH_HOSTS: http://elasticsearch:9200
+      NODE_OPTIONS: "--max-old-space-size=512"
+    ports:
+      - "35601:5601"
+    depends_on:
+      elasticsearch:
+        condition: service_healthy
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+  # --- vLLM Self-Hosted Inference / Judge Server (Profile: gpu) ---
+  vllm:
+    image: vllm/vllm-openai:latest
+    profiles: ["gpu"]
+    container_name: evalgrid-vllm
+    command: --model Qwen/Qwen2.5-7B-Instruct --max-model-len 16384 --port 8000
+    ports:
+      - "38088:8000"
+    volumes:
+      - hf_cache:/root/.cache/huggingface
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+    restart: unless-stopped
+    networks:
+      - evalgrid-net
+
+volumes:
+  tsdb_data:
+  yb_data:
+  redis_data:
+  minio_data:
+  etcd_data:
+  milvus_data:
+  prom_data:
+  grafana_data:
+  langfuse_db_data:
+  es_data:
+  hf_cache:
+
+networks:
+  evalgrid-net:
+    driver: bridge
